@@ -42,6 +42,8 @@ const CAPABILITIES = [
   { id: 'voice.tts_muted', name: '静音（运行时）', group: '语音', kind: 'config', key: 'tts.muted', default: false, hot: true, note: '与「静默模式」不是一回事；托盘/能力页即时同源（能力页会直接下发 __ttsMuted + 打断当前播报）' },
   { id: 'voice.asr', name: '语音识别', group: '语音', kind: 'config', key: 'asr.enabled', default: true, hot: false, impl: 'asr/asr_server.py', port: 1000 },
   { id: 'voice.ptt', name: '按住说话', group: '语音', kind: 'config', key: 'asr.ptt_enabled', default: true, hot: false, note: 'ASRProcessor 启动时缓存，改完要重启' },
+  // 2026-11-29 P1：看视频时 PTT 暂停（默认关）。消费者：asr-processor.pttStartRecording。
+  { id: 'voice.ptt_video_pause', name: '看视频时暂停按住说话', group: '语音', kind: 'config', key: 'voice.ptt_pause_in_video', default: false, hot: false, impl: 'js/voice/asr-processor.js', note: '开=世界活动为 video/watching 时按 V 只提示「看片中，语音暂停」，不录音不送 ASR；ASRProcessor 构造时读一次，改完需重启' },
   { id: 'voice.barge_in', name: '说话时打断', group: '语音', kind: 'config', key: 'asr.voice_barge_in', default: false, hot: false },
   // B5（2026-11-23）：语音四态门。ASRProcessor 构造时读一次（js/voice/asr-processor.js:85
   // `this._backchannelGate = duplexCfg.backchannel_gate === true`），之后不重读 → 必须重启。
@@ -63,6 +65,10 @@ const CAPABILITIES = [
 
   // ── 记忆 ──────────────────────────────────────────────────────────────
   { id: 'memory.memos', name: 'MemOS 长期记忆', group: '记忆', kind: 'plugin', key: 'built-in/memos', default: true, hot: true, port: 8003 },
+  // 2026-11-29 P1：补声明（审计指出能力自检把 memos.enabled 当野键）。
+  // soft：config 缺省合法（运行时代码按缺省开/关各分支自行判断）；本项只做「能力面登记」，
+  // 具体读写路径在 components/manager.js（memory 组件的 memos 安装后配置）。
+  { id: 'memory.memos_local', name: '本地 MemOS 记忆', group: '记忆', kind: 'config', key: 'memos.enabled', default: false, hot: false, soft: true, impl: 'js/components/manager.js', note: '本地 MemOS 写入开关（组件管理器的 memos 安装后配置）；缺省 false=不启用本地 memos 组件，云端记忆走 memory.memos 插件' },
   { id: 'memory.recall', name: '长期记忆检索注入', group: '记忆', kind: 'plugin', key: 'community/memory-recall', default: true, hot: true, evidence: { tests: ['_probe/test-memory-recall.cjs', '_probe/test-recall-insights.cjs', '_probe/test-memory-usage.cjs'] } },
   { id: 'memory.evolve', name: '记忆演化（巩固/去重）', group: '记忆', kind: 'plugin', key: 'community/memory-evolve', default: true, hot: true, evidence: { tests: ['_probe/test-memory-evolve-queue.cjs', '_probe/test-memory-integrity.cjs'] } },
   { id: 'memory.profile', name: '用户画像', group: '记忆', kind: 'plugin', key: 'community/user-profile', default: true, hot: true },
@@ -119,6 +125,10 @@ const CAPABILITIES = [
   // ── 视觉 ──────────────────────────────────────────────────────────────
   { id: 'vision.enabled', name: '视觉感知', group: '视觉', kind: 'config', key: 'vision.enabled', default: true, hot: false },
   { id: 'vision.auto_shot', name: '聊天按需截图', group: '视觉', kind: 'config', key: 'vision.auto_screenshot', default: false, hot: false, note: '关它不影响「看屏幕」那条路径' },
+  // 2026-11-29 P1：补声明（审计指出 capabilities 自检把它当野键）。
+  // 消费者：watch-screen 的 _visionTierCfg()（config.vision.tiers.enabled===true 才走本地分档），
+  // 插件持有启动快照 → 改完需重启。开启后看屏摘要走 Ollama（tiers.high，零 API）。
+  { id: 'vision.tiers', name: '视觉模型分档（按空闲显存）', group: '视觉', kind: 'config', key: 'vision.tiers.enabled', default: false, hot: false, impl: 'js/core/vision-tier.js', note: '开=看屏摘要走本地 Ollama 分档（high/mid/low 按空闲显存选模型，零 API）；关=旧路径（provider 多模态）。没配本地模型时开着会失败，fallbackToProvider 控制是否回退文本/云端 provider' },
   { id: 'vision.use_model', name: '视觉模型理解', group: '视觉', kind: 'config', key: 'vision.use_vision_model', default: false, hot: false, impl: 'js/ai/llm-handler.js', note: '开着才把截图发给多模态模型；关着只按关键词/OCR 判定' },
   // 2026-11-23 审计更正：world-sense 插件通过 context.getConfig() 读**启动时的配置快照**，
   // 宿主 /reload-config 不会更新插件上下文 → 这里不是热的（旧声明说「缺省全开」不等于热）。
@@ -326,6 +336,9 @@ function auditCapabilities(env = {}) {
         // 2026-11-28 P0-5（G2）：安装版的器官在 installRoot/components/<组件id>/ 下，
         // 不在仓库根。不补这些候选，能力页会对 TTS/ASR/一起看/声纹 4 项误报缺失。
         if (installRoot) {
+          // 2026-11-29 P1-9：安装版把 js/** 一并放进 resources/app/ —— 没这条候选时
+          // 像 vision.tiers（js/core/vision-tier.js）这类只在 app 内实现的声明会误报缺失。
+          cands.push(path.join(installRoot, 'resources', 'app', cap.impl));
           // 底座自带：TTS 是 resources/tts/dafeiyu-tts.exe（源码形态的 edge-tts/tts_server.py 不随包）
           if (/^edge-tts[\\/]/.test(cap.impl)) cands.push(path.join(installRoot, 'resources', 'tts', 'dafeiyu-tts.exe'));
           // pet-runtime/** 在 resources/app 下

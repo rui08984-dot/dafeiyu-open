@@ -253,12 +253,16 @@ class ASRController {
 
     /**
      * PTT：按下，开始录音
+     * @returns {boolean|undefined} false = 处理器拒绝（无可用麦克风 / 视频态暂停），
+     *   调用方不要再显示「录音中…」
      */
     pttStartRecording() {
         if (this.asrEnabled && this.asrProcessor?.pttStartRecording) {
-            this.asrProcessor.pttStartRecording();
-            eventBus.emit(Events.ASR_START);
+            const started = this.asrProcessor.pttStartRecording();
+            if (started !== false) eventBus.emit(Events.ASR_START);
+            return started;
         }
+        return undefined;
     }
 
     /**

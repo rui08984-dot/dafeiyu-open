@@ -67,7 +67,9 @@
     "merge_window_ms": 300,
     "client_silence_ms": 150,
     "ptt_enabled": true,
-    "ptt_key": "v"
+    "ptt_key": "v",
+    "mic_device_hint": "INZONE,Realtek",
+    "mic_blacklist": ""
   },
   "bert": {
     "enabled": false,
@@ -281,6 +283,7 @@
     "enabled": true
   },
   "voice": {
+    "ptt_pause_in_video": false,
     "duplex": {
       "backchannel_gate": false,
       "noise_confidence_threshold": 0.35,

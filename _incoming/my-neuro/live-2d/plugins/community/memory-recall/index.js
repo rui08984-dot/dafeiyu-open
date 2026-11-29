@@ -1714,22 +1714,22 @@ class MemoryRecallPlugin extends Plugin {
     catch (e) { try { __silentAudit.audit('index.js:continuity', e); } catch (e2) {} }
 
     // ⓪ 久别重逢：先看看他是不是刚回来
+    // P1（2026-11-29）：降级为**语气提示**。旧文本要求「必须自然地带出『你离开了 N 天』」，
+    // 模型照抄成「四天不见人影」写进日记 —— 用户没说过离开，天数是系统推断。现在：
+    //   · 只给「可用久别重逢的语气」建议，禁止提具体天数/时长、禁止声称知道用户去了哪；
+    //   · N<2 天不注入（几小时的间隔太常见，注入只会让她拿推断当事实）。
     try {
       const r = this._checkReunion();
-      if (r) {
-        const desc = r.human || ((r.hours >= 1 ? r.hours + ' 小时' : r.minutes + ' 分钟'));
-        // 别写成「你可以提一句」——模型会选更抓眼的画面去聊，完全忽略它。
-        // 明确要求「这句话里必须出现离开时长」，再把语气留给她自己的性格。
-        let hint = '【重要：用户刚回来。他离开了 ' + desc + ' 才说出这句话。】';
-        hint += '这一句回复里**必须**自然地带出「你离开了 ' + desc + '」这件事';
-        hint += '（关心、吐槽、阴阳怪气都行，用你自己的语气，别客套）。';
-        if (r.hourNow >= 0 && r.hourNow < 5) hint += '现在已经是凌晨 ' + r.hourNow + ' 点，可以顺势念叨他熬夜。';
-        else if (r.hourNow >= 23) hint += '现在快半夜了，可以顺势念叨他熬夜。';
-        else if (r.hours >= 6) hint += '隔了大半天，可以问问去干嘛了。';
+      if (r && r.hours >= 48) {
+        const days = Math.max(2, Math.round(r.hours / 24));
+        let hint = '（系统提示：距上次会话约 ' + days + ' 天，可用久别重逢的语气开场；'
+          + '不要提及具体天数/时长，不要声称知道用户去了哪；语气留给你自己。）';
+        if (r.hourNow >= 0 && r.hourNow < 5) hint += '现在是凌晨，可以顺势念叨他熬夜（别提具体几点）。';
+        else if (r.hourNow >= 23) hint += '现在快半夜了，可以顺势念叨他熬夜（别提具体几点）。';
         hint += '不要说「数据库」「记录显示」这种词。';
         // volatile：久别重逢提示每轮不同，绝不进 system（否则历史前缀缓存全废）
         try { this.context.addSystemPromptPatch('memory-recall-reunion', hint, { volatile: true }); } catch (e) { try { __silentAudit.audit('index.js:463', e); } catch (e2) {} }
-        this.context.log('info', '[memory-recall] 久别重逢: 离开 ' + desc);
+        this.context.log('info', '[memory-recall] 久别重逢语气提示（间隔 ≥2 天，不注入具体时长）');
       }
     } catch (e) { try { __silentAudit.audit('index.js:466', e); } catch (e2) {} }
 

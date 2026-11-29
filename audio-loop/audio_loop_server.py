@@ -117,6 +117,15 @@ class AudioLoop:
         self.asr_calls = 0
         self.asr_fails = 0
         self._q: queue.Queue[np.ndarray] = queue.Queue(maxsize=200)
+        # ── 回环看门狗（P1，2026-11-29）──────────────────────────────────
+        # 事故：WASAPI loopback 端点偶发失效后仍持续吐「恒定电平」（全 0 或固定 DC），
+        # VAD 切出来的全是无声段，SenseVoice 对空音频幻觉出韩文，滚动字幕照发。
+        # 这里只做一件保守的事：最近 6 段 rms/peak 都恒定（极差 <1e-3）→ 重开一次流，
+        # 采集格式/切句参数一律不动。
+        self._seg_levels: list[tuple[float, float]] = []
+        self._reopen_requested = False
+        self._last_watchdog_at = 0.0
+        self.watchdog_reopens = 0
 
     # ---------- 采集 ----------
     def _capture_loop(self):
@@ -162,6 +171,11 @@ class AudioLoop:
                                 self.log(f"[loop] 输出设备已切换：{self.device_name} → {_cur}，重开回环")
                                 break
                         data = rec.record(numframes=BLOCK)
+                        # 看门狗要求重开（另一线程判定端点失效）：跳出 with → 外层 while
+                        # 重新拿 default_speaker()/recorder，等于关闭并重开一次 WASAPI 流。
+                        if self._reopen_requested:
+                            self._reopen_requested = False
+                            break
                         if self.paused.is_set():
                             continue
                         mono = np.asarray(data, dtype=np.float32).mean(axis=1)
@@ -175,9 +189,38 @@ class AudioLoop:
                 time.sleep(2)
 
     def _fail(self, message: str):
+        # P1：errors 条目带时间戳（原来只有消息，出现「采集中断」时无法对上日志时间）
+        stamped = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
         self.log("[loop][ERR] " + message)
-        self.errors.append(message)
+        self.errors.append(stamped)
         self.errors = self.errors[-8:]
+
+    def _note_segment_level(self, rms: float, peak: float):
+        """回环看门狗：最近 6 段 rms 与 peak 都恒定（极差 <1e-3）→ 疑似端点失效。
+
+        只在**已经有 6 段**之后判定：真实播放的内容 rms/peak 天然有起伏，
+        恒定电平只会出现在「端点死了还在吐同一帧」的场景。判定命中后置
+        `_reopen_requested`，由采集线程关闭并重开一次 WASAPI 流（60 秒冷却，
+        避免在真正持续静音的片源上反复重开）。
+        """
+        self._seg_levels.append((float(rms), float(peak)))
+        if len(self._seg_levels) < 6:
+            return
+        rms_vals = [x[0] for x in self._seg_levels]
+        peak_vals = [x[1] for x in self._seg_levels]
+        if (max(rms_vals) - min(rms_vals)) >= 1e-3 or (max(peak_vals) - min(peak_vals)) >= 1e-3:
+            return
+        now = time.time()
+        if now - self._last_watchdog_at < 60:
+            return
+        self._last_watchdog_at = now
+        self._seg_levels.clear()
+        self.watchdog_reopens += 1
+        self._reopen_requested = True
+        self.log(
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+            f"[watchdog] 回环电平恒定，疑似端点失效，已重开（第 {self.watchdog_reopens} 次）"
+        )
 
     # ---------- 切句 + 识别 ----------
     def _segment_loop(self):
@@ -224,6 +267,13 @@ class AudioLoop:
 
     def _transcribe(self, audio: np.ndarray, start_ms: int, end_ms: int):
         pcm = np.clip(audio, -1.0, 1.0)
+        # 回环看门狗（P1）：每段先记电平，判定在 _note_segment_level 里（不改采集/识别）
+        try:
+            _rms_lv = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2))) if pcm.size else 0.0
+            _peak_lv = float(np.max(np.abs(pcm))) if pcm.size else 0.0
+            self._note_segment_level(_rms_lv, _peak_lv)
+        except Exception:
+            pass
         pcm16 = (pcm * 32767.0).astype(np.int16)
         wav = _wav_bytes(pcm16, SAMPLE_RATE)
         boundary = "----pet" + uuid.uuid4().hex
@@ -413,6 +463,7 @@ def make_server(service: AudioLoop, port: int):
                     "recording": service.recording,
                     "device": service.device_name,
                     "device_changes": service.device_changes,
+                    "watchdog_reopens": service.watchdog_reopens,
                     "paused": service.paused.is_set(),
                     "segments": len(service.transcript.items),
                     "asr_calls": service.asr_calls,

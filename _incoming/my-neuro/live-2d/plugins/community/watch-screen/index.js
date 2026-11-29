@@ -477,6 +477,8 @@ class WatchScreenPlugin extends Plugin {
             keyframeMinGapMs: cfg.organKeyframeMinGapMs ?? DEFAULTS.keyframeMinGapMs,
             sceneMinGapMs: cfg.organSceneMinGapMs ?? DEFAULTS.sceneMinGapMs,
             quietKeyframeMs: cfg.organQuietKeyframeMs ?? DEFAULTS.quietKeyframeMs,
+            // P1（2026-11-29）静默期本地摘要间隔（tiers.enabled=true 才生效，零 API）
+            quietLocalDigestMs: cfg.organQuietLocalDigestMs ?? DEFAULTS.quietLocalDigestMs,
             // 数字默认值唯一源在 vision-organ.js（VISION_BUDGET_PER_HOUR_DEFAULT，ADR-014=90/h）；
             // 实际预算在 _visionBudgetOk 里经 resolveVisionBudgetPerHour 归一（旧出厂值 220 → 90）。
             visionBudgetPerHour: cfg.organVisionBudgetPerHour ?? DEFAULTS.visionBudgetPerHour,
@@ -602,6 +604,50 @@ class WatchScreenPlugin extends Plugin {
             summarize: (frame) => this._summarizeFrame(frame),
             isBusy: () => this._isTtsBusy(),
             isQuiet: () => { try { return !!global.__petQuiet; } catch (e) { return false; } },
+            // P1（2026-11-29）静默不瞎：静默期每 quietLocalDigestMs 允许一次**本地** VLM 摘要。
+            // 只走 config.vision.tiers（Ollama，零 API）；本地不可用/失败 → null，
+            // 器官落回本地采样。绝不回退云端 provider（静默期不打云）。
+            localDigest: async (frame) => {
+                try {
+                    const config = this.context.getConfig() || {};
+                    const tiers = config.vision && config.vision.tiers;
+                    if (!tiers || tiers.enabled !== true) return null;   // 分档没开：维持现状
+                    const raw = await this._shrinkFrame(frame.base64);
+                    const messages = [
+                        {
+                            role: 'system',
+                            content: [
+                                '你是一个「看屏幕」的感知器官，不是助手。你的输出会被存成一条时间线记录，供另一个模型读。',
+                                '规则：',
+                                '1) 只输出一句中文，不超过 40 个字，不要引号、不要「用户似乎」、不要建议或提问。',
+                                '2) 必须先定性内容类型：剧集 / 电影 / 游戏 / 代码 / 网页 / 聊天 / 文档 / 音乐 / 桌面 / 其他。桌宠、动漫角色立绘窗口算「桌面」，不要算游戏。',
+                                '3) 再补一个能认出来的细节：画面里在发生什么、界面上有什么、有没有字幕台词。',
+                                '4) 不要描述「有图标」「有窗口」这种废话——那是任何桌面都有的。',
+                                '示例：「剧集：两个男人在昏暗房间里对峙，字幕写着『你早就知道』」。',
+                            ].join('\n'),
+                        },
+                        {
+                            role: 'user',
+                            content: [
+                                { type: 'text', text: '这一帧是什么内容？按规则回一句。' },
+                                { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + raw, detail: 'low' } },
+                            ],
+                        },
+                    ];
+                    // _summarizeViaTier：tiers 可用 → 返回文本；本地全档失败且
+                    // fallbackToProvider=false（P0 已改）→ 抛错。这里 catch 成 null，
+                    // 保证「本地不可用 → 维持本地采样」；fallbackToProvider=true 的旧
+                    // 配置也不会在静默期打云（catch 掉、绝不走 provider 分支）。
+                    const text = await this._summarizeViaTier(messages, tiers, this._organConfig.summaryMaxChars);
+                    return (text == null) ? null : text;
+                } catch (e) {
+                    return null;   // 本地不可用（VRAM 不足/失败）：静默期维持本地采样
+                }
+            },
+            onLocalDigest: (entry) => {
+                // 静默期本地摘要只写时间线（kind:'local'），不触发主动开口/评论链。
+                try { this._recordTimeline(entry); } catch (e) { try { __silentAudit.audit('index.js:quiet-digest-timeline', e); } catch (e2) {} }
+            },
             onKeyframe: (entry) => {
                 // _handleKeyframe 是 async（内部 await maybeSpeak）。VisionOrgan 只用
                 // try/catch 包同步调用，异步 reject 会变成 unhandledRejection —— 这里接住。
@@ -1850,6 +1896,20 @@ class WatchScreenPlugin extends Plugin {
             const pending = [];
             for (const card of cards.values()) {
                 const s = syncs.get(String(card.t));
+                // P0（2026-11-29）：历史占位卡不再补传。内容含「画面基本静止 / 未理解内容」
+                // 的是静默期本地采样的占位卡（原实现照样 POST 成【主人】的事实）；
+                // 含「主人于…和我一起」的是旧版第一人称断言卡（用户没说过的话）。
+                // 标 skipped（只标一次），以后不再排队。
+                const content = String(card.content || '');
+                if (/画面基本静止|未理解内容|主人于.*和我一起/.test(content) || card.local_only === true) {
+                    this._cardSkippedLegacy = (this._cardSkippedLegacy || 0) + 1;
+                    const already = s && (Number(s.added || 0) > 0 || s.skipped);
+                    if (!already) {
+                        const why = card.local_only === true ? 'flood-quota' : 'placeholder';
+                        try { fsx.appendFileSync(p, JSON.stringify({ type: 'sync', t: card.t, added: 0, skipped: why }) + '\n', 'utf8'); } catch (e) { /* 标不了下次再标 */ }
+                    }
+                    continue;
+                }
                 if (s) {
                     if (Number(s.added || 0) > 0) continue;     // 真正入库
                     if (s.skipped) continue;                     // MemOS 判无价值
@@ -1867,8 +1927,14 @@ class WatchScreenPlugin extends Plugin {
             let ok = 0;
             // 一次只同步 1 条（/add 是两分钟级的请求，批量会排到天荒地老）
             const { card: one, legacy } = pending[0];
+            // P0（2026-11-29）role 语义（读 memos_api_server_v2.py:1955-1964 确认）：
+            //   /add 把 role==='user' 的消息标成「【主人】」——事件卡是机器观测记录，
+            //   用 user 会把「播放器正在播放…」当成主人的话提取成用户事实（当天 173 张卡
+            //   全是这么进库的）。role==='assistant' 标成「【大肥鱼】」，且服务端对 user
+            //   有脚手架 tripwire（_looks_like_program_prompt 只拦 user），assistant 不会被
+            //   静默吞掉 —— 用 assistant 是「最不易被当作用户事实」的形态。
             const res = await this._memosPost('/add', {
-                messages: [{ role: 'user', content: one.content }],
+                messages: [{ role: 'assistant', content: one.content }],
                 user_id: 'feiniu_default',
                 source: 'watch-screen',   // B2 来源标注：一起看的收尾总结
             });
@@ -1916,6 +1982,16 @@ class WatchScreenPlugin extends Plugin {
 
     async _pushEventCard(reason) {
         try {
+            // P0（2026-11-29）：静默期不产事件卡。原来这里不看静默，把「主人于…和我一起在看…
+            // 听到：[环境声]」这种占位卡每 ~65 秒一张 POST /add（一天 173 张），
+            // 而且 role=user → MemOS 当成【主人】的事实写库。静默语义是「不主动开口」，
+            // 事件卡属于主动输出链，一起闭嘴。
+            try {
+                if (global.__petQuiet) {
+                    this._logOnce('card-quiet', '静默期：事件卡不生成（不落盘、不 POST）');
+                    return;
+                }
+            } catch (e) { /* 读不到静默标志就按非静默走旧路径 */ }
             const organ = this._organ;
             const summaries = organ ? (organ.entries || []).filter((e) => e && e.text).slice(-6) : [];
             const lines = (this._audioLines || []).slice(-3);
@@ -1927,31 +2003,53 @@ class WatchScreenPlugin extends Plugin {
             const pad2 = (n) => String(n).padStart(2, '0');
             const when = (stamp.getMonth() + 1) + '-' + pad2(stamp.getDate()) + ' ' + pad2(stamp.getHours()) + ':' + pad2(stamp.getMinutes());
             const title = this._mediaFile || '（屏幕内容）';
-            const kind = reason === 'interval' ? '看到' : '看完';
-            // ⚠ 2026-11-10 三十九轮真账验证：MemOS /add 对「报告体」事件卡一律返回
-            //   `{status:"success", message:"无有效记忆", added:0}` —— 它只提取**用户事实/偏好**，
-            //   不认「画面：A/B；听到：C」这种结构化报告（实测两次：测试卡、有情节的卡都被丢弃）。
-            //   历史里能检索到的事件卡都是「主人于11月7日23:02看完…情绪平静」这种第一人称陈述。
-            //   所以卡面改成**自然语言的第一人称陪伴记录**（事实+情绪），和 memory-evolve 的格式对齐。
-            const seen = summaries.map((e) => String(e.text).slice(0, 40)).join('；');
-            const heard = lines.map((l) => String(l.text || '').slice(0, 30)).join('；');
-            const arcNow = this._freshArc();
-            const mood = arcNow ? String(arcNow.digest).slice(0, 60) : '';
-            const card = '主人于' + when + '和我一起' + (kind === '看完' ? '看完了' : '在看') + '《' + title + '》。' +
-                (seen ? '看到：' + seen + '。' : '') +
-                (heard ? '听到：' + heard + '。' : '') +
-                (mood ? '当时气氛：' + mood + '。' : '') +
-                '这是我的陪伴记录，不是任务报告。';
+            // P0（2026-11-29）去事实断言：卡面只写**系统实际观测到的东西**。
+            // 删掉「主人于…和我一起在看…」（用户没说过）与「当时气氛：情绪由…」（没观测的推断）。
+            // 画面摘要只在真实存在时写；静默期本地采样条目（未理解内容）不算「看到了」。
+            const realSeen = summaries
+                .filter((e) => !e.local && !/未理解内容|画面基本静止/.test(String(e.text || '')))
+                .map((e) => String(e.text).slice(0, 40)).join('；');
+            const heard = lines.map((l) => String(l.text || '').slice(0, 30)).filter(Boolean).join('；');
+            const card = '系统观测：' + when + ' 播放器正在播放《' + title + '》。' +
+                (realSeen ? '画面摘要：' + realSeen + '。' : '（画面未理解，仅本地采样；未做视觉内容推断）') +
+                (heard ? '对白/声音转写：' + heard + '。' : '') +
+                '（本条为系统观测记录，不是用户陈述。）';
             this._cardAt = now;
+
+            // 防洪 ①：同一内容 10 分钟去重。去重键**不含时间**（卡面里的 when 精确到分钟，
+            // 拿整段卡面当键永远不相等），只看「片名 + 画面摘要 + 对白」这组实质内容。
+            const dedupKey = title + '|' + realSeen + '|' + heard;
+            this._cardSeen = this._cardSeen || new Map();
+            const lastSame = this._cardSeen.get(dedupKey) || 0;
+            if (now - lastSame < 600000) {
+                this._logOnce('card-dup', '事件卡内容与 10 分钟内重复，跳过（不落盘、不 POST）');
+                return;
+            }
+            this._cardSeen.set(dedupKey, now);
+            if (this._cardSeen.size > 60) {
+                for (const k of [...this._cardSeen.keys()].slice(0, 20)) this._cardSeen.delete(k);
+            }
+
+            // 防洪 ②：每小时最多 6 张。超了**只落盘不 POST**（保留本地证据，不去污染长期记忆）
+            const hourKey = Math.floor(now / 3600000);
+            if (this._cardHour !== hourKey) { this._cardHour = hourKey; this._cardHourCount = 0; }
+            this._cardHourCount = (this._cardHourCount || 0) + 1;
+            const overQuota = this._cardHourCount > 6;
 
             // ① 先落本地（毫秒级，永不丢；MemOS 挂了也留得住）
             try {
                 const fsx = require('fs');
                 fsx.mkdirSync(this._coWatchDir(), { recursive: true });
-                fsx.appendFileSync(this._cardPath(), JSON.stringify({ t: now, reason, content: card, synced: false }) + '\n', 'utf8');
-                this.context.log('info', '[一起看] 事件卡已落本地（' + reason + '）：' + card.slice(0, 50) + '…');
+                const row = { t: now, reason, content: card, synced: false };
+                if (overQuota) row.local_only = true;
+                fsx.appendFileSync(this._cardPath(), JSON.stringify(row) + '\n', 'utf8');
+                this.context.log('info', '[一起看] 事件卡已落本地（' + reason + (overQuota ? '，本小时超 6 张只落盘' : '') + '）：' + card.slice(0, 50) + '…');
             } catch (e) {
                 this.context.log('warn', '[一起看] 事件卡落本地失败: ' + (e && e.message || e));
+            }
+            if (overQuota) {
+                this._logOnce('card-quota', '本小时事件卡已超 6 张：只落盘，不再 POST /add');
+                return;
             }
 
             // ② MemOS 异步补传（不阻塞调用方；它慢是它的事）

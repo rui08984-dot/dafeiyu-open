@@ -139,6 +139,27 @@ class ASRProcessor {
 
         // PTT（按住说话）模式
         this.pttModeEnabled = this.config.asr?.ptt_enabled || false;
+        // P1（2026-11-29）：看视频时 PTT 暂停（默认关）。
+        this._pttPauseInVideo = this.config.voice?.ptt_pause_in_video === true;
+
+        // ── 麦克风设备选择（2026-11-29 P0）────────────────────────────────
+        // 事故：自动选麦选中「Steam Streaming Microphone」虚拟设备，16/16 次 rms=0，
+        // ASR 对空音频幻觉出韩文「그」，她照着回了。这里三件事：
+        //   ① 虚拟设备黑名单（默认正则；config.asr.mic_blacklist 逗号分隔子串可覆盖）
+        //   ② 真麦 hint（config.asr.mic_device_hint，逗号分隔子串）优先参与测量
+        //   ③ 全部不可用时置 _micUnusable，PTT 直接拒绝而不是「假装在录」
+        this._micUnusable = false;
+        this._micLastPick = null;          // { label, rms, at } 供 doctor/日志看
+        this._micBlacklistRe = (() => {
+            const raw = String(this.config.asr?.mic_blacklist || '').trim();
+            if (!raw) return /steam|oculus|iriun|voicemeeter|vb-?audio|立体声混音|stereo mix|virtual|snap camera|nvidia broadcast/i;
+            const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+            if (!parts.length) return null;
+            const esc = parts.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+            try { return new RegExp(esc.join('|'), 'i'); } catch (e) { return null; }
+        })();
+        this._micHintTokens = String(this.config.asr?.mic_device_hint || '')
+            .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 
         // 初始化
         this.setupAudioSystem();
@@ -510,13 +531,21 @@ class ASRProcessor {
         // 注意：状态管理已通过事件系统自动处理，无需手动设置
     }
 
-    /** 列出候选输入设备（去掉 communications 重复项） */
+    /** 列出候选输入设备（去掉 communications 重复项；再过一遍虚拟设备黑名单） */
     async _candidateInputs() {
         try {
             const devs = await navigator.mediaDevices.enumerateDevices();
-            return devs.filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+            const inputs = devs.filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
                 .slice(0, 6)
                 .map((d) => ({ id: d.deviceId, label: d.label || '' }));
+            // P0（2026-11-29）：Steam/Oculus/Iriun/Voicemeeter/立体声混音这类虚拟设备
+            // 采出来永远是全 0，只会浪费 400ms 还可能被「最响」误选。启动时过滤掉。
+            const re = this._micBlacklistRe;
+            if (!re) return inputs;
+            const kept = inputs.filter((c) => !re.test(String(c.label || '')));
+            const dropped = inputs.length - kept.length;
+            if (dropped > 0) console.log('[麦克风] 黑名单过滤掉 ' + dropped + ' 个虚拟设备');
+            return kept;
         } catch (e) { return []; }
     }
 
@@ -553,43 +582,76 @@ class ASRProcessor {
     }
 
     /**
-     * 探测哪个麦克风真的能收到声音。
-     * 背景：这台机器默认设备（INZONE 耳机麦）采到的是全 0，用户按 V 说话永远识别不出来。
-     * 逐个试 400ms，挑 rms 最大的那个；全都没声音就返回 null（用系统默认）。
+     * 探测哪个麦克风真的能收到声音（P0 重构，2026-11-29）。
+     * 背景：这台机器默认设备（INZONE 耳机麦）采到的是全 0；且候选列表里混着
+     * Steam/Oculus 虚拟设备，逐个量完可能恰好选中全 0 的那个 → ASR 幻觉。
+     * 策略：
+     *   ① 候选先过虚拟设备黑名单（_candidateInputs 已做）；
+     *   ② config.asr.mic_device_hint 命中的设备**排最前**，量到 rms>1e-4 直接选它；
+     *   ③ 其余候选逐个量 400ms，取最响（≥0.006 提前停）；
+     *   ④ 全部 rms<1e-4 → _micUnusable=true（PTT keydown 直接拒绝），字幕提示一次。
+     * @returns {{id:string,label:string,rms:number}|null} 选中设备（null=没有能出声的）
      */
-    async pickAudibleInput() {
-        if (this._audibleInputId !== undefined) return this._audibleInputId;
-        this._audibleInputId = null;
+    async _pickBestMic() {
+        if (this._micPicking) return null;
+        this._micPicking = true;
         try {
-            const devs = await navigator.mediaDevices.enumerateDevices();
-            const inputs = devs.filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
-            let best = null, bestRms = 0.001;   // 阈值：低于 0.001 视作静音
-            for (const d of inputs.slice(0, 5)) {
-                try {
-                    const st = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: d.deviceId } } });
-                    const ctx = new AudioContext();
-                    const src = ctx.createMediaStreamSource(st);
-                    const an = ctx.createAnalyser(); an.fftSize = 512;
-                    src.connect(an);
-                    const buf = new Float32Array(an.fftSize);
-                    let peak = 0;
-                    for (let i = 0; i < 6; i++) {
-                        await new Promise((r) => setTimeout(r, 65));
-                        an.getFloatTimeDomainData(buf);
-                        let s = 0; for (let k = 0; k < buf.length; k++) s += buf[k] * buf[k];
-                        const rms = Math.sqrt(s / buf.length);
-                        if (rms > peak) peak = rms;
-                    }
-                    st.getTracks().forEach((t) => t.stop());
-                    try { ctx.close(); } catch (e) { try { __silentAudit.audit('asr-processor.js:311', e); } catch (e2) {} }
-                    if (peak > bestRms) { bestRms = peak; best = d.deviceId; }
-                } catch (e) { try { __silentAudit.audit('asr-processor.js:313', e); } catch (e2) {} }
+            const candidates = await this._candidateInputs();   // [{id, label}]（已过滤黑名单）
+            const hintTok = this._micHintTokens;
+            const hinted = [], others = [];
+            for (const c of candidates) {
+                const label = String(c.label || '').toLowerCase();
+                (hintTok.length && hintTok.some((t) => label.indexOf(t) !== -1) ? hinted : others).push(c);
             }
-            this._audibleInputId = best;
-            if (best) console.log('[麦克风] 探测到可用设备，rms=' + bestRms.toFixed(4));
-            else console.log('[麦克风] 所有设备都没声音（未接麦/被静音）');
-        } catch (e) { this._audibleInputId = null; }
-        return this._audibleInputId;
+            if (hintTok.length && hinted.length) {
+                console.log('[麦克风] hint 命中 ' + hinted.length + ' 个候选，优先测量');
+            }
+            let best = null, bestRms = 0;
+            for (const cand of hinted.concat(others)) {
+                const isHinted = hintTok.length && hinted.indexOf(cand) !== -1;
+                try {
+                    const st = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: cand.id }, channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+                    const rms = await this._measureStream(st);
+                    if (rms > bestRms) {
+                        if (best) { try { this.mediaStream && this.mediaStream.getTracks().forEach((x) => x.stop()); } catch (e) { try { __silentAudit.audit('asr-processor.js:pick-close', e); } catch (e2) {} } }
+                        bestRms = rms;
+                        best = cand;
+                        this.mediaStream = st;
+                    } else {
+                        try { st.getTracks().forEach((x) => x.stop()); } catch (e) { try { __silentAudit.audit('asr-processor.js:pick-skip', e); } catch (e2) {} }
+                    }
+                    // hint 命中的设备只要真有声音（>1e-4）就收工，不再试别的
+                    if (isHinted && rms > 0.0001) break;
+                    if (bestRms > 0.006) break;   // 够响了，不用再试
+                } catch (e) { try { __silentAudit.audit('asr-processor.js:pick-err', e); } catch (e2) {} }
+            }
+            if (best && bestRms >= 0.0001) {
+                this._micUnusable = false;
+                this._micLastPick = { label: best.label, rms: bestRms, at: Date.now() };
+                console.log('[麦克风] 选中「' + String(best.label || '未知设备').slice(0, 30) + '」 rms=' + bestRms.toFixed(4));
+                return { id: best.id, label: best.label, rms: bestRms };
+            }
+            // 全部候选都没声音：不许默默继续 —— 置标志，PTT 直接拒绝，字幕/日志各提示一次
+            this._micUnusable = true;
+            this._micLastPick = { label: best ? best.label : '', rms: bestRms, at: Date.now() };
+            if (!this._micDeadWarned) {
+                this._micDeadWarned = true;
+                const msg = '[麦克风] 没找到能用的麦克风（候选 ' + candidates.length
+                    + ' 个，最高 rms=' + bestRms.toFixed(6) + '）。检查设备是否被系统静音，或用 config.asr.mic_device_hint 指定真麦';
+                console.warn(msg);
+                try { logToTerminal('warn', msg); } catch (e2) { /* 留痕失败不影响 */ }
+                try { global.showSubtitle && global.showSubtitle('（没找到能用的麦克风，检查设备后重启）', 3200); } catch (e) { try { __silentAudit.audit('asr-processor.js:pick-dead', e); } catch (e3) {} }
+            }
+            return null;
+        } finally {
+            this._micPicking = false;
+        }
+    }
+
+    /** 兼容旧调用：返回选中设备的 id（null=没有能出声的）。 */
+    async pickAudibleInput() {
+        const picked = await this._pickBestMic();
+        return picked ? picked.id : null;
     }
 
     async startRecording() {
@@ -600,9 +662,12 @@ class ASRProcessor {
             try { logToTerminal('warn', '[asr] 录音前重建 VAD 失败（继续按退避重连）：' + ((e && e.message) || e)); } catch (_) { }
         }
         try {
-            // 麦克风选择：默认设备经常是"耳机麦但耳机没接/静音"，
-            // 实测这台机器默认采到的是 rms=0.00001（全静音），而内置阵列麦是 0.02。
-            // 所以：① 支持配置指定设备；② 没指定时先探测，选真的能出声的那个。
+            // 麦克风选择（P0 重构 2026-11-29）：
+            //   ① config.asr.mic_device_id 显式指定 → 直接用，不探测；
+            //   ② 否则走 _pickBestMic()：虚拟设备黑名单过滤 → hint 命中优先 →
+            //      逐候选量 400ms 取最响；全部 rms<1e-4 时置 _micUnusable 并字幕提示。
+            //   Electron 踩坑记录（真机上验证过）：getUserMedia 传 {deviceId:{exact:id}} 在本
+            //   环境可能抛 OverconstrainedError；不传 deviceId 时"默认设备"经常是虚拟麦。
             const micDeviceId = (this.config?.asr?.mic_device_id) || '';
             let audioConstraints = {
                 channelCount: 1,
@@ -612,46 +677,17 @@ class ASRProcessor {
             };
             if (micDeviceId) {
                 audioConstraints.deviceId = { exact: micDeviceId };
-            } else {
-                try {
-                    const picked = await this.pickAudibleInput();
-                    if (picked) {
-                        audioConstraints.deviceId = { exact: picked };
-                        console.log('[麦克风] 自动选中可出声设备:', picked.slice(0, 16));
-                    }
-                } catch (e) { try { __silentAudit.audit('asr-processor.js:343', e); } catch (e2) {} }
-            }
-            // Electron 踩坑记录（真机上验证过）：
-            //   ① getUserMedia 传 {deviceId:{exact:id}} 在本环境会抛 OverconstrainedError；
-            //   ② 不传 deviceId 时它挑的"默认设备"经常是虚拟麦/Oculus 麦，采到全 0；
-            //   ③ 同一个 enumerateDevices() 在探测脚本和主链路里拿到的"默认"还可能不一样。
-            // 所以最终策略：**按实际采音能量选设备** —— 挨个打开、量 400ms、挑最响的。
-            // 这一步只在启动时做一次（结果缓存），代价约 0.5~1.5 秒。
-            const candidates = await this._candidateInputs();   // [{id, label}]
-            let chosen = null, chosenRms = 0;
-            for (const cand of candidates) {
-                try {
-                    const st = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: cand.id }, channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-                    const rms = await this._measureStream(st);
-                    if (rms > chosenRms) {
-                        if (chosen) { try { this.mediaStream && this.mediaStream.getTracks().forEach((x) => x.stop()); } catch (e) { try { __silentAudit.audit('asr-processor.js:358', e); } catch (e2) {} } }
-                        chosenRms = rms;
-                        chosen = cand;
-                        this.mediaStream = st;
-                    } else {
-                        try { st.getTracks().forEach((x) => x.stop()); } catch (e) { try { __silentAudit.audit('asr-processor.js:363', e); } catch (e2) {} }
-                    }
-                    if (chosenRms > 0.006) break;   // 够响了，不用再试
-                } catch (e) { try { __silentAudit.audit('asr-processor.js:366', e); } catch (e2) {} }
-            }
-            if (!this.mediaStream) {
-                // 所有候选都失败 → 退回系统默认（至少别完全跑不起来）
-                console.warn('[麦克风] 所有候选设备都不可用，退回默认设备');
                 this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+                console.log('[麦克风] 使用配置指定设备: ' + String(micDeviceId).slice(0, 16));
             } else {
-                // chosen 可能为 null（所有候选都不可用、退回默认设备）——
-                // 原实现裸读 chosen.label 会抛 TypeError，把 startRecording 后半段直接打断。
-                console.log('[麦克风] 选中「' + String((chosen && chosen.label) || '默认设备').slice(0, 30) + '」 rms=' + chosenRms.toFixed(4));
+                // 自动选麦：结果（含打开着的流）由 _pickBestMic 写入 this.mediaStream。
+                const picked = await this._pickBestMic();
+                if (picked) audioConstraints.deviceId = { exact: picked.id };
+                if (!this.mediaStream) {
+                    // 所有候选都失败 → 退回系统默认（至少别完全跑不起来；PTT 仍会被拒）
+                    console.warn('[麦克风] 所有候选设备都不可用，退回默认设备');
+                    this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+                }
             }
 
             this.audioContext = new AudioContext({ sampleRate: this.SAMPLE_RATE });
@@ -730,6 +766,31 @@ class ASRProcessor {
         this._bargeCheckActive = false;
         this._suppressUtterance = false;   // 停止后不把「附和抑制」带到下一次录音
         this._clearDeferredBarge();        // B5：也别把「待定打断」带到下一次
+    }
+
+    // ══ P0 幻觉过滤（2026-11-29）══════════════════════════════════════════
+    // 只对「语音识别结果」生效（processRecording / processSiliconFlowRecording），
+    // 打字输入不经过这里。白名单是真实存在的短附和（嗯/啊/哦…），拦掉的是
+    // 「去标点后只剩 0~1 个有效字符、且不在白名单」的结果 —— 典型如空音频幻觉出的
+    // 单个韩文「그」/日文假名，或者乱码单字符。
+    static ASR_SINGLE_CHAR_WHITELIST = ['嗯', '啊', '哦', '噢', '喔', '额', '诶', '欸', '嗨', '哈', '好', '对', '是', '行', '嗯嗯', '好的', 'yes', 'no', 'ok'];
+
+    /**
+     * 判断一条识别结果是不是「大概率幻觉」。
+     * @param {string} text ASR 返回文本
+     * @returns {boolean} true = 建议丢弃（不送 LLM）
+     */
+    _isLikelyAsrHallucination(text) {
+        const raw = String(text == null ? '' : text).trim();
+        if (!raw) return true;                                       // 空文本：丢弃（旧行为是当「未知错误」报）
+        // 去掉标点/空白/常见无意义符号后，看还剩几个「有效字符」
+        const stripped = raw
+            .replace(/[\s\u3000-\u303F\uFF00-\uFFEF.,!?;:'"()（）【】《》「」、。，！？；：…—~·]+/g, '')
+            .trim();
+        if (stripped.length > 1) return false;                       // ≥2 个有效字符：正常话
+        const single = (stripped || raw).toLowerCase();
+        return !ASRProcessor.ASR_SINGLE_CHAR_WHITELIST.includes(single)
+            && !ASRProcessor.ASR_SINGLE_CHAR_WHITELIST.includes(raw.toLowerCase());
     }
 
     // ══ B5 backchannel 四态门（2026-11-23，默认关闭）══════════════════════════
@@ -929,16 +990,32 @@ class ASRProcessor {
         // 静音检测：录到全零说明麦克风没在工作（选错设备/被静音/没插）。
         // 之前的表现是"识别出韩文单个字"或"识别失败:未知错误"，
         // 用户完全不知道是麦的问题 —— 这里必须明确说出来。
+        // P0（2026-11-29）：rms<1e-4 的段**不再送 ASR**（空音频只会换来幻觉/未知错误），
+        // 直接丢弃、复位 PTT、字幕提示；0.0005 以下仍只提示不丢弃（可能是很轻的说话）。
+        let _rms = 0;
         try {
             let _sum = 0, _peak = 0;
             for (let i = 0; i < recordedSamples.length; i++) { const v = recordedSamples[i]; _sum += v * v; const a = v < 0 ? -v : v; if (a > _peak) _peak = a; }
-            const _rms = Math.sqrt(_sum / Math.max(1, recordedSamples.length));
+            _rms = Math.sqrt(_sum / Math.max(1, recordedSamples.length));
             this._lastRecordRms = _rms;
-            if (_rms < 0.0005) {
+            if (_rms >= 0.0001 && _rms < 0.0005) {
                 console.warn('[麦克风] 这段录音几乎是静音（rms=' + _rms.toFixed(6) + '）——检查是否选错麦克风或被系统静音');
                 try { global.showSubtitle && global.showSubtitle('（麦克风没声音，检查一下设备？）', 2600); } catch (e) { try { __silentAudit.audit('asr-processor.js:463', e); } catch (e2) {} }
             }
         } catch (e) { try { __silentAudit.audit('asr-processor.js:465', e); } catch (e2) {} }
+
+        // PTT 空段丢弃（P0，2026-11-29）：按住说话时如果整段 rms<1e-4，说明没收到任何声音
+        // （选错设备/被静音/没插麦）。空音频送 ASR 只会换来幻觉或「未知错误」，直接丢弃。
+        // 只对 PTT 生效：VAD 路径由服务端 VAD 判过「有人说话」，零值缓冲可能只是测试/预录尾部。
+        if (this._pttUtterance === true && _rms < 0.0001) {
+            console.warn('[麦克风] PTT 录音 rms=' + _rms.toFixed(6) + '，判定为静音段 → 丢弃（不送 ASR）');
+            try { logToTerminal('info', '[麦克风] PTT 静音段已丢弃 rms=' + _rms.toFixed(6) + '，不送 ASR'); } catch (e) { /* 留痕失败不影响丢弃 */ }
+            try { global.showSubtitle && global.showSubtitle('（没听到声音，检查麦克风）', 2600); } catch (e) { try { __silentAudit.audit('asr-processor.js:silent-drop', e); } catch (e2) {} }
+            this.asrLocked = false;
+            this._pttUtterance = false;
+            this.continuousBuffer = this.continuousBuffer.slice(-this.PRE_RECORD_SAMPLES);
+            return;
+        }
 
         if (recordedSamples.length > this.SAMPLE_RATE * 0.5) {
             const wavBlob = this.float32ToWav(new Float32Array(recordedSamples));
@@ -1061,6 +1138,19 @@ class ASRProcessor {
             const recognizedText = result.text || (result.status === 'success' && result.text);
 
             if (recognizedText) {
+                // P0（2026-11-29）：幻觉过滤。空/近空音频时 SenseVoice 会吐出单个
+                // 韩文/日文字符（实测「그」），送进对话她就照着回。去标点后 ≤1 个
+                // 有效字符且不在白名单 → 丢弃，不送 LLM。打字输入不走这里。
+                if (this._isLikelyAsrHallucination(recognizedText)) {
+                    this._hallucinationDropped = (this._hallucinationDropped || 0) + 1;
+                    const msg = '[asr] 丢弃疑似幻觉识别「' + String(recognizedText).slice(0, 8)
+                        + '」（累计 ' + this._hallucinationDropped + ' 次，不送对话）';
+                    console.warn(msg);
+                    try { logToTerminal('warn', msg); } catch (e) { /* 留痕失败不影响丢弃 */ }
+                    try { global.showSubtitle && global.showSubtitle('（没听清，再说一遍？）', 2400); } catch (e) { /* 字幕失败不影响 */ }
+                    this.asrLocked = false;
+                    return null;
+                }
                 console.log("用户说:", recognizedText);
 
                 // 语音打断模式下的特殊提示
@@ -1134,6 +1224,17 @@ class ASRProcessor {
             const recognizedText = (result.text || '').trim();
             if (!recognizedText) {
                 throw new Error('接口未返回识别文本');
+            }
+            // P0（2026-11-29）：与本地 ASR 同一条幻觉过滤（单个韩文/假名等）
+            if (this._isLikelyAsrHallucination(recognizedText)) {
+                this._hallucinationDropped = (this._hallucinationDropped || 0) + 1;
+                const msg = '[asr] 丢弃疑似幻觉识别「' + String(recognizedText).slice(0, 8)
+                    + '」（SiliconFlow，累计 ' + this._hallucinationDropped + ' 次）';
+                console.warn(msg);
+                try { logToTerminal('warn', msg); } catch (e) { /* 留痕失败不影响丢弃 */ }
+                try { global.showSubtitle && global.showSubtitle('（没听清，再说一遍？）', 2400); } catch (e) { /* 字幕失败不影响 */ }
+                this.asrLocked = false;
+                return null;
             }
             console.log('用户说:', recognizedText);
             // B5：四态门（开关关闭时直接放行）
@@ -1211,6 +1312,10 @@ class ASRProcessor {
             // 附和抑制计数
             suppressedAffirmations: this._suppressedAffirmations,
             affirmationRescued: this._affirmationRescued,
+            // 麦克风健康（P0 2026-11-29）：doctor/探针可直接读，不用再猜日志
+            micUnusable: this._micUnusable === true,
+            micLastPick: this._micLastPick || null,
+            hallucinationDropped: this._hallucinationDropped || 0,
         };
     }
 
@@ -1228,9 +1333,42 @@ class ASRProcessor {
         }
     }
 
+    /** 当前世界活动是不是「在看视频」（只读，拿不到就当否） */
+    _isVideoWorldActive() {
+        try {
+            const w = typeof globalThis.__worldSenseState === 'function' ? globalThis.__worldSenseState() : null;
+            const act = w && w.activity;
+            const stale = !w || w.ok === false || (act && typeof act === 'object' && act.stale === true);
+            const st = stale ? '' : (act && typeof act === 'object' ? (act.state || act.kind || '') : (act || ''));
+            if (/^(video|watching)$/i.test(String(st))) return true;
+        } catch (e) { /* 世界感知读不到就往下走旧路径 */ }
+        try {
+            const pm = global.pluginManager;
+            const entry = pm && pm._plugins && pm._plugins.get('community/watch-screen');
+            const s = entry && entry.plugin && entry.plugin._screenState;
+            const kind = String((s && (s.kind || s.state)) || '');
+            if (/^video/i.test(kind) || /watching/i.test(kind)) return true;
+        } catch (e) { /* watch-screen 没起来：不算视频态 */ }
+        return false;
+    }
+
     // PTT：按下触发，打断TTS并开始录音
     pttStartRecording() {
-        if (this.isRecording) return;
+        if (this.isRecording) return true;
+        // P1（默认关）：看视频时 PTT 暂停 —— 避免剧里的声音被当成用户说话
+        if (this._pttPauseInVideo && this._isVideoWorldActive()) {
+            const msg = '[PTT] 看片中，语音暂停（voice.ptt_pause_in_video=true）';
+            try { logToTerminal('info', msg); } catch (e) { /* 留痕失败不影响拒绝 */ }
+            try { global.showSubtitle && global.showSubtitle('看片中，语音暂停', 2200); } catch (e) { /* 字幕失败不影响拒绝 */ }
+            return false;
+        }
+        // P0：没有能用的麦克风 → 不录音、不送 ASR（空音频只会换来幻觉）
+        if (this._micUnusable) {
+            const msg = '[PTT] 没有可用的麦克风，拒绝录音（详见启动日志里的 [麦克风] 行）';
+            try { logToTerminal('warn', msg); } catch (e) { /* 留痕失败不影响拒绝 */ }
+            try { global.showSubtitle && global.showSubtitle('（没找到能用的麦克风）', 2400); } catch (e) { /* 字幕失败不影响拒绝 */ }
+            return false;
+        }
         // 按V是唯一的打断方式，无论TTS是否在播放都中断（中止旧生成是对的）；
         // 「记不记成被打断」由 interrupt 内部按 isPlaying() 判定 —— 没在播就不记，
         // 否则普通提问会被下一轮当成「话没说完被截断」而莫名开头「行，你说」。
@@ -1245,6 +1383,7 @@ class ASRProcessor {
         this._pttUtterance = true;         // B5：PTT 是明确意图，永不过四态门
         this.recordingStartIndex = this.continuousBuffer.length;
         console.log('PTT: 开始录音');
+        return true;
     }
 
     // PTT: cancel current recording without submitting it to ASR

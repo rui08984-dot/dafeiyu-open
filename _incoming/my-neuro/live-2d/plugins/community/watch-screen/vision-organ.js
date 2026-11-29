@@ -65,6 +65,10 @@ const DEFAULTS = {
     keyframeMinGapMs: 15000,      // 两个关键帧最短间隔
     sceneMinGapMs: 6000,          // 场景切换可以急一点
     quietKeyframeMs: 45000,       // 画面不动也补一条"仍在看"的锚点
+    // P1（2026-11-29）静默期"不瞎"：tiers.enabled=true 时，静默期每这么久允许一次
+    // **本地** VLM 摘要（tiers high，Ollama，零 API 成本）。默认 10 分钟。
+    // 本地不可用（VRAM 不足/调用失败）就维持原来的本地采样，不碰云端。
+    quietLocalDigestMs: 600000,
     visionBudgetPerHour: VISION_BUDGET_PER_HOUR_DEFAULT, // 每小时最多调多少次摘要模型（超过就只留时间戳）
     ringSeconds: 120,
     maxEntries: 240,
@@ -97,6 +101,11 @@ class VisionOrgan {
         this.summarize = typeof options.summarize === 'function' ? options.summarize : null;
         this.isBusy = typeof options.isBusy === 'function' ? options.isBusy : () => false;
         this.isQuiet = typeof options.isQuiet === 'function' ? options.isQuiet : () => false;
+        // P1（2026-11-29）：静默期本地摘要器（只走本地 tiers，绝不回退云端）。
+        // 返回字符串 = 成功；返回 null/抛错 = 本地不可用 → 维持静默期本地采样。
+        this.localDigest = typeof options.localDigest === 'function' ? options.localDigest : null;
+        this.onLocalDigest = typeof options.onLocalDigest === 'function' ? options.onLocalDigest : null;
+        this._lastLocalDigestAt = 0;
         this.onKeyframe = typeof options.onKeyframe === 'function' ? options.onKeyframe : null;
         this.onProactive = typeof options.onProactive === 'function' ? options.onProactive : null;
         this.log = typeof options.log === 'function' ? options.log : () => {};
@@ -121,6 +130,7 @@ class VisionOrgan {
         this._stats = {
             startedAt: null, samples: 0, keyframes: 0, summaries: 0, fallbackEntries: 0,
             localEntries: 0,   // 静默期本地关键帧（不调摘要模型，零 API）
+            localDigests: 0,   // 静默期本地 VLM 摘要（tiers high，零 API；P1 2026-11-29）
             proactiveCount: 0, summarizerErrors: 0, captureErrors: 0, dropped: 0,
             lastSampleAt: 0, lastKeyframeAt: 0, lastSummaryAt: 0,
         };
@@ -278,6 +288,13 @@ class VisionOrgan {
         try { quiet = !!(typeof this.isQuiet === 'function' && this.isQuiet()); } catch (e) {
             try { __silentAudit.audit('vision-organ.js:222', e); } catch (e2) {}
         }
+        // P1（2026-11-29）静默不瞎：每 quietLocalDigestMs 允许一次**本地** VLM 摘要
+        // （tiers high / Ollama，零 API）。成功就写一条 kind:'local' 条目；本地不可用、
+        // 未到间隔或没注入摘要器 → 落回下面的本地采样（行为与改造前一致）。
+        if (quiet && typeof this.localDigest === 'function') {
+            const digestEntry = await this._recordQuietLocalDigest(ts, info);
+            if (digestEntry) return digestEntry;
+        }
         if (quiet) return this._recordLocal(ts, info);
         // 带上联络表：让摘要器一次看一段，而不是一帧
         const infoWithSheet = Object.assign({}, info, {
@@ -339,6 +356,64 @@ class VisionOrgan {
         this._stats.localEntries += 1;
         this._stats.lastKeyframeAt = ts;
         this._trim(ts);
+        return entry;
+    }
+
+    /**
+     * 静默期「不瞎」：按间隔允许一次**本地** VLM 摘要（P1，2026-11-29）。
+     *
+     * 前提：上层注入的 localDigest 只走 config.vision.tiers（Ollama 本地模型，零 API）；
+     * 云端 fallback 在静默期**绝不**放开。本地不可用（VRAM 不足/超时/失败）→ 返回 null，
+     * 调用方落回 _recordLocal（时间戳 + 变化类型），行为与改造前一致。
+     * @returns {object|null} 写入 entries 的 kind:'local' 条目；失败 null
+     */
+    async _recordQuietLocalDigest(ts, info) {
+        if (typeof this.localDigest !== 'function') return null;
+        const gapMs = Number(this.cfg.quietLocalDigestMs);
+        if (!Number.isFinite(gapMs) || gapMs <= 0) return null;
+        if (!info || !info.base64) return null;
+        if (ts - (this._lastLocalDigestAt || 0) < gapMs) return null;
+        // 先记时刻：失败也不要在静默期每个关键帧都重试（本地 8B 冷载很贵）
+        this._lastLocalDigestAt = ts;
+        let text = null;
+        try {
+            text = await this.localDigest({
+                base64: info.base64, ts, kind: info.kind, mad: info.mad, histDist: info.histDist,
+                clock: clockOf(ts), sheet: (this.sheet || []).slice(),
+            });
+        } catch (error) {
+            this.log('[organ] 静默期本地摘要失败（维持本地采样，不回退云端）：' + String(error && error.message || error));
+            return null;
+        }
+        if (!text || !String(text).trim()) {
+            this.log('[organ] 静默期本地摘要为空（本地模型不可用？维持本地采样）');
+            return null;
+        }
+        const entry = {
+            t: ts, clock: clockOf(ts), kind: 'local',
+            mad: Number.isFinite(info.mad) ? +info.mad.toFixed(2) : 0,
+            histDist: Number.isFinite(info.histDist) ? +info.histDist.toFixed(3) : 0,
+            text: String(text).trim().slice(0, this.cfg.summaryMaxChars * 2),
+            local: true,          // 静默期产物：消费方可据此知道「不是常规主动链」
+            localDigest: true,    // 本地 VLM（tiers high），零 API
+            sourceKind: info.kind,
+        };
+        if (info.base64) {
+            const frameId = 'l' + (++this._frameSeq);
+            this.frames.set(frameId, info.base64);
+            entry.frameId = frameId;
+            while (this.frames.size > this.cfg.maxFrames) this.frames.delete(this.frames.keys().next().value);
+        }
+        this.entries.push(entry);
+        this._stats.keyframes += 1;
+        this._stats.localEntries += 1;
+        this._stats.localDigests = (this._stats.localDigests || 0) + 1;
+        this._stats.lastKeyframeAt = ts;
+        this._trim(ts);
+        // 只回调「写时间线」这条链，不触发主动开口（静默语义优先）
+        if (typeof this.onLocalDigest === 'function') {
+            try { this.onLocalDigest(entry, this); } catch (e) { try { __silentAudit.audit('vision-organ.js:quiet-digest-hook', e); } catch (e2) {} }
+        }
         return entry;
     }
 

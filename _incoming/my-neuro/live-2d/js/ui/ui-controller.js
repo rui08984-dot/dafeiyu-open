@@ -1438,12 +1438,22 @@ class UIController {
                 return false;
             }
 
+            logToTerminal('info', `[PTT] ${source} keydown, start recording`);
+            // P0/P1（2026-11-29）：处理器可能拒绝（没有可用麦克风 / 视频态暂停）——
+            // 拒绝时不要显示「录音中…」，否则用户以为在录、说完整段白说。
+            let started = true;
+            if (typeof voiceChat.pttStartRecording === 'function') {
+                const r = voiceChat.pttStartRecording();
+                if (r === false) started = false;
+            }
+            if (!started) {
+                pttActive = false;
+                pttSource = null;
+                logToTerminal('warn', `[PTT] ${source} 被处理器拒绝（无可用麦克风或视频态暂停）`);
+                return false;
+            }
             pttActive = true;
             pttSource = source;
-            logToTerminal('info', `[PTT] ${source} keydown, start recording`);
-            if (typeof voiceChat.pttStartRecording === 'function') {
-                voiceChat.pttStartRecording();
-            }
             this.showSubtitle(recordingText, 0);
             return true;
         };
